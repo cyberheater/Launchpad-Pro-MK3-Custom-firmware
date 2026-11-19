@@ -11,6 +11,9 @@
 //        index, 11 step bytes as below). A step is stored when it is on or differs from an empty step.
 //   then  "PR" + 8 tracks x 16 patterns x u8 step rate in half pulses per step (added later: older firmware stops
 //        reading before it; projects without it give every pattern the track's rate from its settings byte 10)
+//   then  "T2" + tracks 9-16 in the same three parts: 8 x 16 bytes of settings, their patterns, then their 8 x 16
+//        step rates (16-track firmware; 8-track firmware stops reading before it and opens tracks 1-8; projects
+//        without it open with tracks 9-16 empty)
 //   end  u32 CRC-32 (IEEE) of everything before it
 // The older versions below hold 8 projects of 8 per-track patterns; they are converted once (see migration in mod.rs).
 // Version 5: 64 steps per pattern. 8 slots of 48 KB in the two gaps the older formats leave free: slots 0-3
@@ -36,7 +39,12 @@ use crate::driver;
 
 /// Projects (version 6).
 pub const SLOTS: usize = 32;
-pub const TRACKS: usize = 8;
+pub const TRACKS: usize = 16;
+/// Tracks per bank: the track buttons show one bank of 8 at a time. Each bank is one block of a version-6 record
+/// (tracks 1-8 where 8-track firmware expects them, tracks 9-16 after "T2"); the older formats hold 8 tracks.
+pub const BANK_TRACKS: usize = 8;
+/// Marks the block holding tracks 9-16 (after the rates of tracks 1-8).
+pub const BANK2_MAGIC: [u8; 2] = *b"T2";
 /// Song-wide patterns per project (version 6).
 pub const PATTERNS: usize = 16;
 pub const STEPS: usize = 64;
@@ -72,7 +80,7 @@ pub const TRACK_SETTINGS: usize = 16;
 pub const STEP_BYTES: usize = MAX_NOTES + 3;
 pub const PATTERN_BYTES: usize = 1 + STEPS * STEP_BYTES;
 pub const TRACK_BYTES: usize = TRACK_SETTINGS + OLD_PATTERNS * PATTERN_BYTES;
-pub const BODY: usize = HEADER + TRACKS * TRACK_BYTES;
+pub const BODY: usize = HEADER + BANK_TRACKS * TRACK_BYTES;
 pub const RECORD: usize = BODY + 4;
 const _: () = assert!(RECORD as u32 <= SLOT_SIZE);
 // The low slots end where the v2/v3 area starts; the high slots start after the v4 area and stay inside 1 MB.
@@ -99,7 +107,7 @@ pub const fn layout(version: u8) -> (usize, usize, usize, usize, usize) {
 }
 
 const fn body(version: u8) -> usize {
-    HEADER + TRACKS * layout(version).2
+    HEADER + BANK_TRACKS * layout(version).2
 }
 
 // ---- v1 (import only) ----
