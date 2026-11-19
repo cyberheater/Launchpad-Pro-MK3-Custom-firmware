@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// 8-track step sequencer.
+// 16-track step sequencer (two banks of 8 on the track buttons).
 //
 // Layout (Programmer-mode XY indices):
 //   Grid rows 8..5   32 steps of the selected track's current pattern (row 8 = steps 1-8): steps 1-32, or 33-64
-//                    after ▶ (91 / 92 = ◀ / ▶ switch the page; the other page's arrow is green while the playhead is
-//                    on it). Patterns have up to 64 steps. Tap toggles a step.
+//                    after Shift + ▶ (Shift + 91 / 92 = ◀ / ▶ switch the page; while Shift is held the other page's
+//                    arrow is green while the playhead is on it). Patterns have up to 64 steps. Tap toggles a step.
 //                    Hold a step + tap a note pad = set that step's note; tap more pads in the same hold to build a
 //                    chord (up to 8 notes; tap a lit one again to remove it). Holding a step shows all its notes.
 //   Grid rows 4..1   32 chromatic notes from the track's base note (row 1 = lowest). Tap = choose the note
 //                    new steps get, and preview it. Up / Down (80 / 70) move the note range by an octave.
-//   101-108          track select (the row under the grid).
+//   101-108          track select (the row under the grid), for the bank shown: tracks 1-8 or 9-16.
+//   ◀ / ▶ (91 / 92)  track bank: ◀ = tracks 1-8 (arrow white), ▶ = tracks 9-16 (arrow pink; those tracks show
+//                    paler colours). The selected track moves to the same button in the other bank (with Mute / Solo
+//                    armed only the buttons change, to mute / solo tracks in the other bank). On the Probability and
+//                    Pattern Settings pages ◀ / ▶ still switch the step page.
 //   Mute (2) / Solo (3)  arm a mode (the button flashes; press it again to disarm) in which the track buttons
 //                    mute / solo tracks at once. Shift + Mute / Solo: queued mode (flashes with white) - the change
 //                    waits until that track's pattern next starts from its first step (at once when stopped); the
 //                    track button flashes white meanwhile, and tapping it again cancels. With any track soloed only
 //                    soloed tracks play (a muted one stays silent). Solo is saved with the project.
 //   Hold a track button: steps 1-16 show/set its MIDI channel; note row 1 pads 1-4 set its output
-//                    (USB, DIN 1, DIN 2, DIN 1+2; new tracks start on DIN 1, channel = track number).
+//                    (USB, DIN 1, DIN 2, DIN 1+2; new tracks start on DIN 1, channel = track number, 1-16).
 //   Hold a step:     right-hand column = velocity bar (top = 127 ... bottom = 16), bottom row = gate length in
 //                    eighths of a step (1 = shortest, 8 = whole step; a longer recorded note shows all 8); a lit step tapped and released without an edit
 //                    turns off. Step brightness follows velocity.
@@ -53,7 +57,7 @@
 //   Shift held:      the note area shows the tempo (orange bar = hundreds, then tens and units in white), and the
 //                    Sends button (its printed Shift label is "Tap") is tap tempo: tap it in time; the average of the
 //                    last few taps sets the BPM (a 2 s pause starts over; ignored while following an external clock).
-//   Fixed Length (30) held + step pad: set the pattern length to that step (33-64 on page 2).
+//   Fixed Length (30) held + step pad: set the pattern length to that step (33-64 on page 2, Shift + ▶).
 //   Duplicate (50) held: tap a lit step to copy it (lights cyan), then tap steps to paste it (notes, length, velocity,
 //                    probability); works across both pages.
 //   Clear (60) held + step pad: clear the step; + track button: clear the track's current pattern (its length stays).
@@ -97,7 +101,8 @@ mod project;
 const TRACKS: usize = project::TRACKS;
 const PATTERNS: usize = project::PATTERNS;
 const STEPS: usize = project::STEPS;
-const MAX_OFFS: usize = 160;
+const MAX_OFFS: usize = 256;
+const BANK_TRACKS: usize = project::BANK_TRACKS;
 
 const BTN_SHIFT: u8 = 90;
 const BTN_NOTE_MODE: u8 = 94;
@@ -154,8 +159,13 @@ fn bpm_pixel(bpm: u16, col: usize, row: usize) -> u32 {
     }
 }
 
-const TRACK_COLOURS: [u32; TRACKS] =
-    [0xFF2020, 0xFF8000, 0xFFE000, 0x40FF40, 0x00E0E0, 0x2060FF, 0xA040FF, 0xFF40C0];
+/// Tracks 1-8 in full colours; tracks 9-16 in the same hues, paler, so the two banks are easy to tell apart.
+const TRACK_COLOURS: [u32; TRACKS] = [
+    0xFF2020, 0xFF8000, 0xFFE000, 0x40FF40, 0x00E0E0, 0x2060FF, 0xA040FF, 0xFF40C0, //
+    0xFF9090, 0xFFC080, 0xFFF090, 0xA0FFA0, 0x80F0F0, 0x90B0FF, 0xD0A0FF, 0xFFA0E0,
+];
+/// ◀ / ▶ colours for track bank 1 (tracks 1-8) and bank 2 (tracks 9-16).
+const BANK_COLOURS: [u32; 2] = [0xFFFFFF, 0xFF60C0];
 const OUTPUT_COLOURS: [u32; 4] = [0xFFFFFF, 0x00FF60, 0x00A0FF, 0x00FFFF];
 
 /// Velocity bar on the right-hand column while a step is held: top button = loudest.
@@ -373,6 +383,35 @@ impl Track {
         }
     }
 
+    /// Back to a new, empty track (the same as `Track::new`), in place: building a whole `Track::new` (about 12 KB)
+    /// as a temporary would cost that much stack, and with 16 tracks in RAM there is little stack to spare. The
+    /// destructuring makes a new field a compile error here until it is reset too.
+    fn reset(&mut self, channel: u8) {
+        for pat in self.patterns.iter_mut() {
+            *pat = Pattern::EMPTY;
+        }
+        let Track { patterns: _, pattern, chain_start, chain_end, queued, channel: ch, output, muted, solo, pending_mute,
+            pending_solo, note, base, transpose, position, playing_step, resume_pulse, last_step_us, step_len_us } = self;
+        *pattern = 0;
+        *chain_start = 0;
+        *chain_end = 0;
+        *queued = None;
+        *ch = channel;
+        *output = Output::Din1;
+        *muted = false;
+        *solo = false;
+        *pending_mute = false;
+        *pending_solo = false;
+        *note = 60;
+        *base = 48;
+        *transpose = 0;
+        *position = 0;
+        *playing_step = None;
+        *resume_pulse = 0;
+        *last_step_us = 0;
+        *step_len_us = 125_000;
+    }
+
     fn pat(&self) -> &Pattern {
         &self.patterns[self.pattern as usize % PATTERNS]
     }
@@ -433,6 +472,8 @@ pub struct SequencerApp {
     pending_half: Option<(u64, u64, u8)>,
     /// Step page shown: 0 = steps 1-32, 1 = steps 33-64.
     page: u8,
+    /// Track bank on the track buttons: 0 = tracks 1-8, 1 = tracks 9-16 (◀ / ▶).
+    bank: u8,
     /// Mute / Solo mode for the track buttons, and the flash phase of the armed button (redrawn when it changes).
     arm: Arm,
     blink: bool,
@@ -652,6 +693,14 @@ impl SequencerApp {
                 Track::new(5),
                 Track::new(6),
                 Track::new(7),
+                Track::new(8),
+                Track::new(9),
+                Track::new(10),
+                Track::new(11),
+                Track::new(12),
+                Track::new(13),
+                Track::new(14),
+                Track::new(15),
             ],
             selected: 0,
             playing: false,
@@ -661,6 +710,7 @@ impl SequencerApp {
             pending_step: None,
             pending_half: None,
             page: 0,
+            bank: 0,
             arm: Arm::Off,
             blink: false,
             copy_src: None,
@@ -1508,6 +1558,24 @@ impl SequencerApp {
         self.dirty = true;
     }
 
+    /// Shows track bank `bank` (0 = tracks 1-8, 1 = tracks 9-16) on the track buttons. The selected track moves to
+    /// the same button in the new bank, except while Mute or Solo is armed (then only the buttons change).
+    fn set_bank(&mut self, bank: u8) {
+        let bank = bank.min((TRACKS / BANK_TRACKS - 1) as u8);
+        if bank == self.bank {
+            return;
+        }
+        self.bank = bank;
+        if self.arm == Arm::Off {
+            self.selected = bank as usize * BANK_TRACKS + self.selected % BANK_TRACKS;
+            self.held_track = None;
+            self.held_step = None;
+            self.step_pending_off = false;
+            self.copy_src = None;
+            self.prob_sel = None;
+        }
+    }
+
     fn on_track_button(&mut self, t: usize, pressed: bool) {
         if pressed {
             if self.clear {
@@ -1649,7 +1717,16 @@ impl SequencerApp {
     /// the header is left 0; `project::seal6` fills it in).
     fn emit(&self, sink: &mut dyn FnMut(&[u8])) {
         sink(&project::header6(self.bpm, self.swing, if self.ext_ignore { 0 } else { project::FLAG_FOLLOW_CLOCK }));
-        for tr in self.tracks.iter() {
+        // Tracks 1-8 where 8-track firmware reads them, then tracks 9-16 after "T2" (8-track firmware ignores them).
+        self.emit_bank(0, sink);
+        sink(&project::BANK2_MAGIC);
+        self.emit_bank(1, sink);
+    }
+
+    /// One bank of 8 tracks: settings, the patterns' used steps, then "PR" and each pattern's step rate.
+    fn emit_bank(&self, bank: usize, sink: &mut dyn FnMut(&[u8])) {
+        let tracks = &self.tracks[bank * BANK_TRACKS..(bank + 1) * BANK_TRACKS];
+        for tr in tracks.iter() {
             let mut s = [0u8; project::TRACK_SETTINGS];
             s[0] = tr.channel;
             s[1] = Output::ALL.iter().position(|o| *o == tr.output).unwrap_or(0) as u8;
@@ -1665,7 +1742,7 @@ impl SequencerApp {
             sink(&s);
         }
         let empty = step_bytes(&Step::OFF);
-        for tr in self.tracks.iter() {
+        for tr in tracks.iter() {
             for pat in tr.patterns.iter() {
                 let used = pat.steps.iter().filter(|st| step_bytes(st) != empty).count();
                 sink(&[pat.length, used as u8]);
@@ -1680,7 +1757,7 @@ impl SequencerApp {
         }
         // Extension (older firmware stops reading before it): each pattern's step rate, in half pulses per step.
         sink(&project::RATES_MAGIC);
-        for tr in self.tracks.iter() {
+        for tr in tracks.iter() {
             for pat in tr.patterns.iter() {
                 sink(&[RATE_HALF_PULSES[pat.rate as usize % RATE_HALF_PULSES.len()] as u8]);
             }
@@ -1755,20 +1832,37 @@ impl SequencerApp {
         tr.playing_step = None;
     }
 
-    /// Loads a version-6 record of `len` bytes (CRC already checked). False if it is malformed.
+    /// Loads a version-6 record of `len` bytes (CRC already checked). False if it is malformed. A project saved by
+    /// 8-track firmware has no "T2" block: tracks 9-16 open empty.
     fn load_record6(&mut self, rec: &[u8], len: usize) -> bool {
         let body = &rec[..len - 4];
-        let settings_end = project::HEADER + TRACKS * project::TRACK_SETTINGS;
-        if body.len() < settings_end {
-            return false;
-        }
         self.load_header(body);
-        for (t, tr) in self.tracks.iter_mut().enumerate() {
-            let o = project::HEADER + t * project::TRACK_SETTINGS;
+        let Some(pos) = self.load_bank(0, body, project::HEADER) else {
+            return false;
+        };
+        for (t, tr) in self.tracks.iter_mut().enumerate().skip(BANK_TRACKS) {
+            tr.reset(t as u8);
+        }
+        let m = project::BANK2_MAGIC.len();
+        if body.len() >= pos + m && body[pos..pos + m] == project::BANK2_MAGIC {
+            let _ = self.load_bank(1, body, pos + m);
+        }
+        true
+    }
+
+    /// Loads one bank of 8 tracks starting at `pos` in a version-6 body; returns where it ends, or None if even its
+    /// settings are missing.
+    fn load_bank(&mut self, bank: usize, body: &[u8], mut pos: usize) -> Option<usize> {
+        let tracks = &mut self.tracks[bank * BANK_TRACKS..(bank + 1) * BANK_TRACKS];
+        if body.len() < pos + BANK_TRACKS * project::TRACK_SETTINGS {
+            return None;
+        }
+        for (t, tr) in tracks.iter_mut().enumerate() {
+            let o = pos + t * project::TRACK_SETTINGS;
             Self::load_settings(tr, &body[o..o + project::TRACK_SETTINGS], PATTERNS);
         }
-        let mut pos = settings_end;
-        for tr in self.tracks.iter_mut() {
+        pos += BANK_TRACKS * project::TRACK_SETTINGS;
+        for tr in tracks.iter_mut() {
             for pat in tr.patterns.iter_mut() {
                 pat.steps = [Step::OFF; STEPS];
                 if pos + 2 > body.len() {
@@ -1792,16 +1886,16 @@ impl SequencerApp {
         }
         // Per-pattern step rates (absent in projects saved before they existed: the track's rate stays).
         let m = project::RATES_MAGIC.len();
-        if body.len() >= pos + m + TRACKS * PATTERNS && body[pos..pos + m] == project::RATES_MAGIC {
+        if body.len() >= pos + m + BANK_TRACKS * PATTERNS && body[pos..pos + m] == project::RATES_MAGIC {
             pos += m;
-            for tr in self.tracks.iter_mut() {
+            for tr in tracks.iter_mut() {
                 for pat in tr.patterns.iter_mut() {
                     pat.rate = rate_from_saved(body[pos], 0);
                     pos += 1;
                 }
             }
         }
-        true
+        Some(pos.min(body.len()))
     }
 
     /// Loads an old (version 2-5) record: its 8 per-track patterns become patterns 1-8.
@@ -1809,7 +1903,10 @@ impl SequencerApp {
         self.load_header(rec);
         // Notes stored per step: 1 in version 2, 4 in version 3, 8 from version 4; 32 steps per pattern before version 5.
         let (step_bytes, pattern_bytes, track_bytes, stored_notes, stored_steps) = project::layout(rec[4]);
-        for (t, tr) in self.tracks.iter_mut().enumerate() {
+        for (t, tr) in self.tracks.iter_mut().enumerate().skip(BANK_TRACKS) {
+            tr.reset(t as u8);
+        }
+        for (t, tr) in self.tracks.iter_mut().enumerate().take(BANK_TRACKS) {
             let base = project::HEADER + t * track_bytes;
             Self::load_settings(tr, &rec[base..base + project::TRACK_SETTINGS], project::OLD_PATTERNS);
             for (p, pat) in tr.patterns.iter_mut().enumerate() {
@@ -1836,9 +1933,12 @@ impl SequencerApp {
         self.bpm = u16::from_le_bytes([rec[5], rec[6]]).clamp(30, 300);
         self.swing = 50;
         self.ext_ignore = true;
-        for (t, tr) in self.tracks.iter_mut().enumerate() {
+        for (t, tr) in self.tracks.iter_mut().enumerate().skip(BANK_TRACKS) {
+            tr.reset(t as u8);
+        }
+        for (t, tr) in self.tracks.iter_mut().enumerate().take(BANK_TRACKS) {
             let b = &rec[8 + t * project::V1_TRACK_BYTES..8 + (t + 1) * project::V1_TRACK_BYTES];
-            *tr = Track::new(t as u8);
+            tr.reset(t as u8);
             let pat = &mut tr.patterns[0];
             pat.length = b[0].clamp(1, STEPS as u8);
             tr.channel = b[1] & 0x0f;
@@ -1857,7 +1957,7 @@ impl SequencerApp {
     /// A new, empty project.
     fn load_blank(&mut self) {
         for (t, tr) in self.tracks.iter_mut().enumerate() {
-            *tr = Track::new(t as u8);
+            tr.reset(t as u8);
         }
         self.bpm = 120;
         self.swing = 50;
@@ -2205,7 +2305,8 @@ impl SequencerApp {
         // their colour, others dark. A queued change flashes white. Otherwise: selected track bright, others dim, and
         // tracks silenced by mute or solo darker still.
         let any_solo = self.tracks.iter().any(|t| t.solo);
-        for t in 0..TRACKS {
+        let bank_first = self.bank as usize * BANK_TRACKS;
+        for t in bank_first..bank_first + BANK_TRACKS {
             let tc = TRACK_COLOURS[t];
             let tr = &self.tracks[t];
             let pending = match self.arm {
@@ -2225,7 +2326,7 @@ impl SequencerApp {
             } else {
                 dim(tc, 3)
             };
-            led::set(101 + t as u8, track_led);
+            led::set(101 + (t - bank_first) as u8, track_led);
         }
         // Bottom row: Mute (red) and Solo (blue) flash while armed (queued mode alternates with white); dim otherwise.
         let flash = |on: u32, queued: bool| if self.blink { on } else if queued { 0xFFFFFF } else { dim(on, 4) };
@@ -2308,14 +2409,18 @@ impl SequencerApp {
         led::set(BTN_PLAY, play);
         led::set(BTN_SEQUENCER, 0xFFFFFF);
         led::set(BTN_NOTE_MODE, 0x202020);
-        // ◀ / ▶: the page shown is white; the other page is green while the playhead is on it, grey if the pattern
-        // reaches it, dim if not.
+        // ◀ / ▶ show the track bank: the bank shown lit bright (bank 1 white, bank 2 pink), the other dim. With Shift
+        // held, and on the Probability and Pattern Settings pages, they show the step page instead: the page shown
+        // is white; the other page is green while the playhead is on it, grey if the pattern reaches it, dim if not.
+        let show_pages = self.shift || self.prob_view || self.pset_view;
         let (sel_len, sel_play) = {
             let tr = &self.tracks[self.selected];
             (tr.pat().length as usize, tr.playing_step.filter(|_| self.playing).map(|p| p as usize / PAGE_STEPS))
         };
         for (pg, btn) in [(0u8, BTN_LEFT), (1u8, BTN_RIGHT)] {
-            let c = if self.page == pg {
+            let c = if !show_pages {
+                if self.bank == pg { BANK_COLOURS[pg as usize] } else { dim(BANK_COLOURS[pg as usize], 4) }
+            } else if self.page == pg {
                 0xFFFFFF
             } else if sel_play == Some(pg as usize) {
                 0x00C000
@@ -2438,10 +2543,10 @@ impl App for SequencerApp {
             self.on_note_pad(pad, event.pressed, event.value);
         } else if let (true, false) = ((101..=108).contains(&i), self.arm == Arm::Off) {
             if event.pressed {
-                self.mute_solo_tap((i - 101) as usize);
+                self.mute_solo_tap(self.bank as usize * BANK_TRACKS + (i - 101) as usize);
             }
         } else if (101..=108).contains(&i) {
-            self.on_track_button((i - 101) as usize, event.pressed);
+            self.on_track_button(self.bank as usize * BANK_TRACKS + (i - 101) as usize, event.pressed);
         } else if let (Some(step), true, true) = (self.held_step, i % 10 == 9, (1..=8).contains(&(i / 10))) {
             if event.pressed {
                 let shift = self.shift;
@@ -2557,12 +2662,15 @@ impl App for SequencerApp {
                 BTN_PLAY if event.pressed => {
                     self.play_pressed();
                 }
-                BTN_LEFT if event.pressed => {
-                    self.page = 0;
-                    self.dirty = true;
-                }
-                BTN_RIGHT if event.pressed => {
-                    self.page = 1;
+                BTN_LEFT | BTN_RIGHT if event.pressed => {
+                    // ◀ / ▶ choose the track bank; with Shift held, and on the Probability and Pattern Settings
+                    // pages, they choose the step page (1-32 / 33-64) instead.
+                    let which = (i == BTN_RIGHT) as u8;
+                    if self.shift || self.prob_view || self.pset_view {
+                        self.page = which;
+                    } else {
+                        self.set_bank(which);
+                    }
                     self.dirty = true;
                 }
                 BTN_UP if event.pressed => self.shift_octave(true),

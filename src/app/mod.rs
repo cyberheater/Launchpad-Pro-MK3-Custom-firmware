@@ -9,7 +9,7 @@ pub mod host;
 pub mod palette_editor;
 pub mod performance;
 pub mod programmer;
-/// 8-track step sequencer: Launchpad Pro MK3 only (needs its DIN outputs, flash and RAM).
+/// 16-track step sequencer: Launchpad Pro MK3 only (needs its DIN outputs, flash and RAM).
 #[cfg(feature = "launchpad-pro-mk3")]
 pub mod sequencer;
 pub mod setup;
